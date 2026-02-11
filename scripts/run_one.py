@@ -1,9 +1,11 @@
 from __future__ import annotations
 import numpy as np
+import matplotlib.pyplot as plt
 
-from src.models.dynamics import propagate_truth
-from src.models.radar import sample_measurement
-from src.viz.plots import polar_to_xy, plot_truth_and_measurements
+from src.models.dynamics import constant_velocity_F, process_noise_Q, propagate_truth
+from src.models.radar import sample_measurement, h_range_bearing, jacobian_H_range_bearing
+from src.tracking.ekf import EKF
+from src.viz.plots import polar_to_xy
 
 
 def main() -> None:
@@ -16,27 +18,60 @@ def main() -> None:
     radar_xy = np.array([0.0, -1000.0])
 
     # Truth initial state: [px, py, vx, vy]
-    x = np.array([0.0, 0.0, 50.0, 10.0], dtype=float)
+    x_true = np.array([0.0, 0.0, 50.0, 10.0], dtype=float)
 
     # Noise parameters
-    sigma_a = 1.0              # accel noise std (m/s^2)
-    sigma_r = 5.0              # range noise std (m)
-    sigma_theta_deg = 0.5
-    sigma_theta = np.deg2rad(sigma_theta_deg)
+    sigma_a = 1.0
+    sigma_r = 5.0
+    sigma_theta = np.deg2rad(0.5)
+
+    # Model matrices
+    F = constant_velocity_F(dt)
+    Q = process_noise_Q(dt, sigma_a)
+    R = np.diag([sigma_r**2, sigma_theta**2])
+
+    # EKF initial guess (intentionally a bit off)
+    x0 = np.array([100.0, -900.0, 40.0, 0.0], dtype=float)
+    P0 = np.diag([1000.0, 1000.0, 100.0, 100.0])
+
+    ekf = EKF(x0, P0, F, Q, R)
 
     truth = np.zeros((steps, 4), dtype=float)
+    est = np.zeros((steps, 4), dtype=float)
     meas_xy = np.zeros((steps, 2), dtype=float)
 
     for k in range(steps):
-        truth[k] = x
+        truth[k] = x_true
 
-        z = sample_measurement(x, radar_xy, sigma_r, sigma_theta, rng)
+        # Measurement from truth
+        z = sample_measurement(x_true, radar_xy, sigma_r, sigma_theta, rng)
         meas_xy[k] = polar_to_xy(z, radar_xy)
 
-        x = propagate_truth(x, dt, sigma_a, rng)
+        # EKF predict + update
+        ekf.predict()
+        ekf.update(
+            z,
+            h_func=lambda x: h_range_bearing(x, radar_xy),
+            H_func=lambda x: jacobian_H_range_bearing(x, radar_xy),
+        )
+        est[k] = ekf.x
 
-    truth_xy = truth[:, :2]
-    plot_truth_and_measurements(truth_xy, meas_xy, radar_xy)
+        # Propagate truth
+        x_true = propagate_truth(x_true, dt, sigma_a, rng)
+
+    # --- Plot ---
+    plt.figure()
+    plt.plot(truth[:, 0], truth[:, 1], label="Truth")
+    plt.scatter(meas_xy[:, 0], meas_xy[:, 1], s=12, label="Measurements")
+    plt.plot(est[:, 0], est[:, 1], label="EKF Estimate")
+    plt.scatter([radar_xy[0]], [radar_xy[1]], marker="x", s=80, label="Radar")
+    plt.xlabel("x (m)")
+    plt.ylabel("y (m)")
+    plt.axis("equal")
+    plt.grid(True)
+    plt.legend()
+    plt.title("Radar Tracking with EKF")
+    plt.show()
 
 
 if __name__ == "__main__":
