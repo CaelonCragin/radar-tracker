@@ -44,3 +44,14 @@ class EKF:
         self.x = self.x + K @ y
         I = np.eye(self.P.shape[0])
         self.P = (I - K @ H) @ self.P
+
+    def predict_measurement(self, h_func, H_func) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Returns (z_pred, S) for gating/association:
+          z_pred = h(x_pred)
+          S = H P H^T + R
+        """
+        z_pred = h_func(self.x)
+        H = H_func(self.x)
+        S = H @ self.P @ H.T + self.R
+        return z_pred, S
