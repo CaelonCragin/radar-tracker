@@ -1,5 +1,7 @@
 from __future__ import annotations
 import numpy as np
+import csv
+from pathlib import Path
 
 from src.models.dynamics import constant_velocity_F, process_noise_Q, propagate_truth
 from src.models.radar import h_range_bearing, jacobian_H_range_bearing
@@ -10,7 +12,7 @@ from src.tracking.initializer import choose_init_pair_two_scans, init_from_two_m
 from src.metrics.metrics import position_rmse
 
 
-def run_trial(seed: int) -> tuple[float, float]:
+def run_trial(seed: int) -> tuple[float, float, float]:
     rng = np.random.default_rng(seed)
 
     dt = 0.1
@@ -35,12 +37,13 @@ def run_trial(seed: int) -> tuple[float, float]:
     Q = process_noise_Q(dt, sigma_a)
     R = np.diag([sigma_r**2, sigma_theta**2])
 
-    # --- Init: get first two scans with measurements ---
+    # --- Init: get first two scans with measurements + indices for dt_eff ---
     z1_list = None
     z2_list = None
+    k1 = None
+    k2 = None
 
-    # Use a short init window
-    for _ in range(60):
+    for k in range(60):
         z_list = sample_measurement_set(
             x_true=x_true,
             radar_xy=radar_xy,
@@ -55,27 +58,32 @@ def run_trial(seed: int) -> tuple[float, float]:
         )
         if len(z_list) > 0 and z1_list is None:
             z1_list = z_list
+            k1 = k
         elif len(z_list) > 0 and z1_list is not None and z2_list is None:
             z2_list = z_list
+            k2 = k
             break
 
         x_true = propagate_truth(x_true, dt, sigma_a, rng)
 
-    if z1_list is None or z2_list is None:
-        # failed to initialize -> bad trial
-        return float("inf"), 0.0
+    if z1_list is None or z2_list is None or k1 is None or k2 is None:
+        return float("inf"), 0.0, float("inf")
 
-    pair = choose_init_pair_two_scans(z1_list, z2_list, radar_xy, dt, v_prior=60.0, v_max=250.0)
+    dt_eff = (k2 - k1) * dt
+    if dt_eff <= 0:
+        dt_eff = dt
+
+    pair = choose_init_pair_two_scans(z1_list, z2_list, radar_xy, dt_eff, v_prior=60.0)
     if pair is None:
-        return float("inf"), 0.0
+        return float("inf"), 0.0, float("inf")
 
     z1, z2 = pair
-    x0 = init_from_two_measurements(z1, z2, radar_xy, dt)
+    x0 = init_from_two_measurements(z1, z2, radar_xy, dt_eff)
     P0 = np.diag([2e4, 2e4, 5e3, 5e3])
 
     ekf = EKF(x0, P0, F, Q, R)
 
-    # Reset sim for consistent trial after init
+    # Reset sim for main run
     rng = np.random.default_rng(seed)
     x_true = np.array([0.0, 0.0, 50.0, 10.0], dtype=float)
 
@@ -121,21 +129,29 @@ def run_trial(seed: int) -> tuple[float, float]:
 
     rmse = position_rmse(truth[:, :2], est[:, :2])
     update_rate = updates / steps
-    return rmse, update_rate
+    return rmse, update_rate, dt_eff
 
 
 def main() -> None:
     n = 200
-    rmses = []
-    rates = []
+    out_path = Path("outputs")
+    out_path.mkdir(parents=True, exist_ok=True)
+    csv_path = out_path / "monte_carlo.csv"
 
+    rows = []
     for i in range(n):
-        rmse, rate = run_trial(seed=1000 + i)
-        rmses.append(rmse)
-        rates.append(rate)
+        seed = 1000 + i
+        rmse, rate, dt_eff = run_trial(seed=seed)
+        rows.append((seed, rmse, rate, dt_eff))
 
-    rmses = np.array(rmses, dtype=float)
-    rates = np.array(rates, dtype=float)
+    # Save CSV
+    with csv_path.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["seed", "rmse_m", "update_rate", "dt_eff_s"])
+        w.writerows(rows)
+
+    rmses = np.array([r[1] for r in rows], dtype=float)
+    rates = np.array([r[2] for r in rows], dtype=float)
 
     finite = np.isfinite(rmses)
     rmses_ok = rmses[finite]
@@ -147,6 +163,7 @@ def main() -> None:
     print(f"RMSE mean: {np.mean(rmses_ok):.2f} m")
     print(f"RMSE std:  {np.std(rmses_ok):.2f} m")
     print(f"Update rate mean: {np.mean(rates_ok):.1%}")
+    print(f"Saved: {csv_path}")
 
 
 if __name__ == "__main__":
